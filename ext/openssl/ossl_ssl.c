@@ -96,6 +96,42 @@ ossl_sslctx_s_alloc(VALUE klass)
     return obj;
 }
 
+#ifndef OPENSSL_NO_QUIC
+static VALUE
+ossl_sslctx_set_quic_context(VALUE self)
+{
+    SSL_CTX *current_ctx, *new_ctx;
+    GetSSLCTX(self, current_ctx);
+    SSL_CTX_free(current_ctx);
+
+    if (!(new_ctx = SSL_CTX_new(OSSL_QUIC_client_method()))) {
+        ossl_raise(eSSLError, "SSL_CTX_new");
+    }
+
+    RTYPEDDATA_DATA(self) = new_ctx;
+
+    return self;
+}
+#endif /* OPENSSL_NO_QUIC */
+
+static VALUE
+ossl_sslctx_quic_enabled(VALUE self)
+{
+#ifndef OPENSSL_NO_QUIC
+    SSL_CTX *ctx;
+    GetSSLCTX(self, ctx);
+    const SSL_METHOD *method = SSL_CTX_get_ssl_method(ctx);
+    if (method == OSSL_QUIC_client_method() ||
+        method == OSSL_QUIC_client_thread_method()) { // TODO: server method also
+        return Qtrue;
+    } else {
+        return Qfalse;
+    }
+#else
+    return Qfalse;
+#endif
+}
+
 static VALUE
 ossl_call_client_cert_cb(VALUE obj)
 {
@@ -2576,6 +2612,20 @@ ossl_ssl_alpn_protocol(VALUE self)
         return rb_str_new((const char *) out, outlen);
 }
 
+static VALUE
+ossl_ssl_set_alpn_protocols(VALUE self, VALUE protos)
+{
+    SSL *ssl;
+    VALUE enc_protos = ssl_encode_npn_protocols(protos);
+
+    GetSSL(self, ssl);
+    if (SSL_set_alpn_protos(ssl, (unsigned char *)RSTRING_PTR(enc_protos),
+                                RSTRING_LEN(enc_protos)))
+        ossl_raise(eSSLError, "SSL_CTX_set_alpn_protos");
+
+    return protos;
+}
+
 /*
  * call-seq:
  *    session.export_keying_material(label, length) -> String
@@ -3098,6 +3148,11 @@ Init_ossl_ssl(void)
     rb_define_method(cSSLContext, "options",     ossl_sslctx_get_options, 0);
     rb_define_method(cSSLContext, "options=",     ossl_sslctx_set_options, 1);
 
+#ifndef OPENSSL_NO_QUIC
+    rb_define_method(cSSLContext, "set_quic_context", ossl_sslctx_set_quic_context, 0);
+#endif
+    rb_define_method(cSSLContext, "quic_enabled?", ossl_sslctx_quic_enabled, 0);
+
     /*
      * Document-class: OpenSSL::SSL::SSLSocket
      */
@@ -3142,6 +3197,9 @@ Init_ossl_ssl(void)
 #endif
 #ifdef HAVE_SSL_GET0_GROUP_NAME
     rb_define_method(cSSLSocket, "group", ossl_ssl_get_group, 0);
+#endif
+#ifndef OPENSSL_NO_QUIC
+    rb_define_method(cSSLSocket, "alpn_protocols=", ossl_ssl_set_alpn_protocols, 1);
 #endif
 
     rb_define_const(mSSL, "VERIFY_NONE", INT2NUM(SSL_VERIFY_NONE));
