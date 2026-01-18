@@ -32,6 +32,7 @@ VALUE mSSL;
 static VALUE eSSLError;
 static VALUE cSSLContext;
 VALUE cSSLSocket;
+static VALUE cSSLStream;
 
 static VALUE eSSLErrorWaitReadable;
 static VALUE eSSLErrorWaitWritable;
@@ -47,7 +48,7 @@ static ID id_i_cert_store, id_i_ca_file, id_i_ca_path, id_i_verify_mode,
           id_i_session_remove_cb, id_i_npn_select_cb, id_i_npn_protocols,
           id_i_alpn_select_cb, id_i_alpn_protocols, id_i_servername_cb,
           id_i_verify_hostname, id_i_keylog_cb, id_i_tmp_dh_callback;
-static ID id_i_io, id_i_context, id_i_hostname;
+static ID id_i_io, id_i_context, id_i_hostname, id_i_connection;
 
 static int ossl_ssl_ex_ptr_idx;
 static int ossl_sslctx_ex_ptr_idx;
@@ -2251,6 +2252,90 @@ ossl_ssl_stop(VALUE self)
     return Qnil;
 }
 
+#ifndef OPENSSL_NO_QUIC
+/*
+ * call-seq:
+ *    ssl.stream_conclude => nil
+ *
+ * Signals the normal end of the send part of a QUIC stream.
+ * This causes a QUIC STREAM frame with the FIN flag to be sent.
+ *
+ * This method is only meaningful for QUIC stream SSL objects.
+ */
+static VALUE
+ossl_ssl_stream_conclude(VALUE self)
+{
+    SSL *ssl;
+    int ret;
+
+    GetSSL(self, ssl);
+    ret = SSL_stream_conclude(ssl, 0);
+    if (ret <= 0) {
+        ossl_raise(eSSLError, "SSL_stream_conclude");
+    }
+    return Qnil;
+}
+
+static VALUE
+ossl_ssl_new_stream(VALUE self, VALUE arg)
+{
+    SSL *ssl, *strm;
+    uint64_t flags;
+    VALUE stream_obj;
+
+    GetSSL(self, ssl);
+    Check_Type(arg, T_FIXNUM);
+    flags = NUM2ULL(arg);
+
+    if (!ssl)
+        ossl_raise(eSSLError, NULL);
+
+    strm = SSL_new_stream(ssl, flags);
+    if (!strm)
+        ossl_raise(eSSLError, "SSL_new_stream");
+
+    /* Create SSLStream instance */
+    stream_obj = rb_obj_alloc(cSSLStream);
+    RTYPEDDATA_DATA(stream_obj) = strm;
+    SSL_set_ex_data(strm, ossl_ssl_ex_ptr_idx, (void *)stream_obj);
+
+    /* Keep reference to parent connection for GC */
+    rb_ivar_set(stream_obj, id_i_connection, self);
+
+    return stream_obj;
+}
+
+/*
+ * call-seq:
+ *    stream.stream_id => Integer
+ *
+ * Returns the QUIC stream ID.
+ */
+static VALUE
+ossl_ssl_stream_id(VALUE self)
+{
+    SSL *ssl;
+    uint64_t stream_id;
+
+    GetSSL(self, ssl);
+    stream_id = SSL_get_stream_id(ssl);
+
+    return ULL2NUM(stream_id);
+}
+
+/*
+ * call-seq:
+ *    stream.connection => SSLSocket
+ *
+ * Returns the parent QUIC connection.
+ */
+static VALUE
+ossl_sslstream_connection(VALUE self)
+{
+    return rb_ivar_get(self, id_i_connection);
+}
+#endif
+
 /*
  * call-seq:
  *    ssl.cert => cert or nil
@@ -3199,7 +3284,34 @@ Init_ossl_ssl(void)
     rb_define_method(cSSLSocket, "group", ossl_ssl_get_group, 0);
 #endif
 #ifndef OPENSSL_NO_QUIC
+    rb_define_const(cSSLSocket, "SSL_STREAM_FLAG_UNI", UINT2NUM(SSL_STREAM_FLAG_UNI));
+    rb_define_const(cSSLSocket, "SSL_STREAM_FLAG_NO_BLOCK", UINT2NUM(SSL_STREAM_FLAG_NO_BLOCK));
+    rb_define_const(cSSLSocket, "SSL_STREAM_FLAG_ADVANCE", UINT2NUM(SSL_STREAM_FLAG_ADVANCE));
     rb_define_method(cSSLSocket, "alpn_protocols=", ossl_ssl_set_alpn_protocols, 1);
+    rb_define_method(cSSLSocket, "stream_conclude", ossl_ssl_stream_conclude, 0);
+    rb_define_method(cSSLSocket, "new_stream", ossl_ssl_new_stream, 1);
+
+    /*
+     * Document-class: OpenSSL::SSL::SSLStream
+     *
+     * Represents a QUIC stream. Created by SSLSocket#new_stream.
+     */
+    cSSLStream = rb_define_class_under(mSSL, "SSLStream", cSSLSocket);
+    rb_define_alloc_func(cSSLStream, ossl_ssl_s_alloc);
+    rb_undef_method(cSSLStream, "initialize");
+
+    /* Disable methods not applicable to streams */
+    rb_undef_method(cSSLStream, "connect");
+    rb_undef_method(cSSLStream, "connect_nonblock");
+    rb_undef_method(cSSLStream, "accept");
+    rb_undef_method(cSSLStream, "accept_nonblock");
+    rb_undef_method(cSSLStream, "hostname=");
+    rb_undef_method(cSSLStream, "session=");
+    rb_undef_method(cSSLStream, "session_reused?");
+
+    /* Stream-specific methods */
+    rb_define_method(cSSLStream, "stream_id", ossl_ssl_stream_id, 0);
+    rb_define_method(cSSLStream, "connection", ossl_sslstream_connection, 0);
 #endif
 
     rb_define_const(mSSL, "VERIFY_NONE", INT2NUM(SSL_VERIFY_NONE));
@@ -3358,5 +3470,6 @@ Init_ossl_ssl(void)
     DefIVarID(io);
     DefIVarID(context);
     DefIVarID(hostname);
+    DefIVarID(connection);
 #endif /* !defined(OPENSSL_NO_SOCK) */
 }
